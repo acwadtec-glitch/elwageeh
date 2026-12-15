@@ -6,13 +6,24 @@ import logging
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton
+)
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters
 )
 
 from openai import AsyncOpenAI
+
 
 # =========================================================
 # 1. إعدادات التشغيل
@@ -109,6 +120,7 @@ def db():
 
 def init_db():
     folder = os.path.dirname(DB_PATH)
+
     if folder:
         os.makedirs(folder, exist_ok=True)
 
@@ -394,61 +406,60 @@ def admin_booking_keyboard(booking_id):
 
 
 # =========================================================
-# 4. القائمة الرئيسية والسوشيال ميديا
+# 4. القوائم الرئيسية وصفحات السوشيال ميديا
 # =========================================================
 
 def main_menu():
-    return InlineKeyboardMarkup([
-        # أيقونات السوشيال ميديا أعلى القائمة
+    keyboard = [
         [
-            InlineKeyboardButton("📸", url=SOCIAL_LINKS["instagram"]),
-            InlineKeyboardButton("📘", url=SOCIAL_LINKS["facebook"]),
-            InlineKeyboardButton("▶️", url=SOCIAL_LINKS["youtube"]),
-            InlineKeyboardButton("🎵", url=SOCIAL_LINKS["tiktok"])
+            KeyboardButton("🔧 حجز موعد إصلاح"),
+            KeyboardButton("📋 حجوزاتي ومتابعة الصيانة")
         ],
         [
-            InlineKeyboardButton(
-                "🔧 حجز موعد إصلاح",
-                callback_data="book"
-            )
+            KeyboardButton("🤖 تحدث مع المساعد الذكي"),
+            KeyboardButton("💬 استفسار عن الخدمات")
         ],
         [
-            InlineKeyboardButton(
-                "📋 حجوزاتي ومتابعة الصيانة",
-                callback_data="mybookings"
-            )
+            KeyboardButton("📍 الفروع وأرقام التواصل"),
+            KeyboardButton("🕘 مواعيد العمل")
         ],
         [
-            InlineKeyboardButton(
-                "🤖 تحدث مع المساعد الذكي",
-                callback_data="ai_chat"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "💬 استفسار عن الخدمات (واتساب)",
-                callback_data="inquiry"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📍 الفروع وأرقام التواصل",
-                callback_data="branches"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🕘 مواعيد العمل",
-                callback_data="hours"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🌐 زور موقعنا",
-                url=WEBSITE
-            )
+            KeyboardButton("🌐 صفحاتنا"),
+            KeyboardButton("🌍 زور موقعنا")
         ]
-    ])
+    ]
+
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
+        input_field_placeholder="اختار الخدمة اللي محتاجها..."
+    )
+
+
+def pages_menu():
+    keyboard = [
+        [
+            KeyboardButton("📸 Instagram"),
+            KeyboardButton("📘 Facebook")
+        ],
+        [
+            KeyboardButton("▶️ YouTube"),
+            KeyboardButton("🎵 TikTok")
+        ],
+        [
+            KeyboardButton("🔙 رجوع")
+        ]
+    ]
+
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
+        input_field_placeholder="اختار صفحة من صفحاتنا..."
+    )
 
 
 def admin_menu():
@@ -472,6 +483,166 @@ def admin_menu():
             )
         ]
     ])
+
+
+async def handle_menu_text(update, ctx, msg):
+    """
+    التعامل مع أزرار Reply Keyboard.
+    ترجع True إذا تم التعامل مع الزر.
+    """
+
+    # -------------------------
+    # قائمة صفحاتنا
+    # -------------------------
+
+    if msg == "🌐 صفحاتنا":
+        ctx.user_data["menu_page"] = "pages"
+
+        await update.message.reply_text(
+            "🌐 صفحات شركة الوجيه الرسمية:\n\n"
+            "اختار المنصة اللي تحب تزورنا عليها:",
+            reply_markup=pages_menu()
+        )
+        return True
+
+    # -------------------------
+    # الرجوع للقائمة الرئيسية
+    # -------------------------
+
+    if msg == "🔙 رجوع":
+        ctx.user_data.pop("menu_page", None)
+
+        await update.message.reply_text(
+            "🏠 رجعناك للقائمة الرئيسية.\n"
+            "اختار الخدمة اللي محتاجها:",
+            reply_markup=main_menu()
+        )
+        return True
+
+    # -------------------------
+    # روابط السوشيال ميديا
+    # -------------------------
+
+    if ctx.user_data.get("menu_page") == "pages":
+
+        links = {
+            "📸 Instagram": SOCIAL_LINKS["instagram"],
+            "📘 Facebook": SOCIAL_LINKS["facebook"],
+            "▶️ YouTube": SOCIAL_LINKS["youtube"],
+            "🎵 TikTok": SOCIAL_LINKS["tiktok"]
+        }
+
+        if msg in links:
+            await update.message.reply_text(
+                f"🌐 رابط الصفحة:\n{links[msg]}",
+                reply_markup=pages_menu()
+            )
+            return True
+
+    # -------------------------
+    # القائمة الرئيسية
+    # -------------------------
+
+    menu_actions = {
+        "🔧 حجز موعد إصلاح": "book",
+        "📋 حجوزاتي ومتابعة الصيانة": "mybookings",
+        "🤖 تحدث مع المساعد الذكي": "ai_chat",
+        "💬 استفسار عن الخدمات": "inquiry",
+        "📍 الفروع وأرقام التواصل": "branches",
+        "🕘 مواعيد العمل": "hours",
+        "🌍 زور موقعنا": "website"
+    }
+
+    if msg not in menu_actions:
+        return False
+
+    # الضغط على أي زر رئيسي ينهي وضع صفحاتنا
+    ctx.user_data.pop("menu_page", None)
+
+    action = menu_actions[msg]
+
+    if action == "book":
+        await begin_booking_from_message(update, ctx)
+        return True
+
+    if action == "mybookings":
+        await my_bookings(update, ctx)
+        return True
+
+    if action == "ai_chat":
+        await start_ai(update, ctx)
+        return True
+
+    if action == "inquiry":
+        await show_inquiry(update, ctx)
+        return True
+
+    if action == "branches":
+        await show_branches(update, ctx)
+        return True
+
+    if action == "hours":
+        await update.message.reply_text(
+            f"🕘 مواعيد العمل:\n{WORKING_HOURS}",
+            reply_markup=main_menu()
+        )
+        return True
+
+    if action == "website":
+        await update.message.reply_text(
+            f"🌍 الموقع الرسمي لشركة الوجيه:\n{WEBSITE}",
+            reply_markup=main_menu()
+        )
+        return True
+
+    return False
+
+
+async def begin_booking_from_message(update, ctx):
+    class FakeQuery:
+        message = update.message
+
+    await begin_booking(FakeQuery(), ctx)
+
+
+async def show_inquiry(update, ctx):
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                f"💬 {name}",
+                url=wa_link(phones[0])
+            )
+        ]
+        for name, phones in BRANCHES.values()
+    ]
+
+    keyboard.append([
+        InlineKeyboardButton(
+            "🌐 زور موقعنا",
+            url=WEBSITE
+        )
+    ])
+
+    await update.message.reply_text(
+        "للاستفسار عن الخدمات كلم أي فرع على الواتساب 👇",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def show_branches(update, ctx):
+    txt = "📍 فروع الشركة:\n\n"
+
+    for name, phones in BRANCHES.values():
+        txt += (
+            f"{name}\n"
+            + "\n".join(f"📞 {p}" for p in phones)
+            + "\n\n"
+        )
+
+    await update.message.reply_text(
+        txt,
+        reply_markup=main_menu()
+    )
 
 
 # =========================================================
@@ -527,7 +698,8 @@ async def ai_reply(update, ctx):
     if not ai_client:
         await update.message.reply_text(
             "⚠️ المساعد الذكي غير مفعل حاليًا.\n"
-            "يرجى التواصل مع إدارة الشركة."
+            "يرجى التواصل مع إدارة الشركة.",
+            reply_markup=main_menu()
         )
         return
 
@@ -580,14 +752,18 @@ async def ai_reply(update, ctx):
 
         ctx.user_data["ai_history"] = history[-12:]
 
-        await update.message.reply_text(answer)
+        await update.message.reply_text(
+            answer,
+            reply_markup=main_menu()
+        )
 
     except Exception as exc:
         log.exception("OpenRouter AI request failed: %s", exc)
 
         await update.message.reply_text(
             "حصلت مشكلة أثناء الاتصال بالمساعد الذكي.\n"
-            "حاول مرة تانية بعد قليل."
+            "حاول مرة تانية بعد قليل.",
+            reply_markup=main_menu()
         )
 
 
@@ -595,7 +771,8 @@ async def start_ai(update, ctx):
     if not ai_client:
         await update.message.reply_text(
             "⚠️ المساعد الذكي غير مفعل.\n"
-            "يرجى ضبط OPENROUTER_API_KEY في Railway."
+            "يرجى ضبط OPENROUTER_API_KEY في Railway.",
+            reply_markup=main_menu()
         )
         return
 
@@ -608,15 +785,8 @@ async def start_ai(update, ctx):
         "تقدر تسألني عن خدمات الشركة والفروع ومواعيد العمل "
         "وأنواع السيارات.\n\n"
         "اكتب سؤالك وأنا هساعدك.\n\n"
-        "للخروج من المحادثة استخدم زر القائمة بالأسفل.",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "⬅️ إنهاء المحادثة",
-                    callback_data="ai_exit"
-                )
-            ]
-        ])
+        "للخروج من المحادثة اضغط على أي زر من القائمة الرئيسية.",
+        reply_markup=main_menu()
     )
 
 
@@ -842,7 +1012,11 @@ async def text_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = (update.message.text or "").strip()
     step = ctx.user_data.get("step")
 
-    # إجراءات الأدمن النصية
+    # -----------------------------------------------------
+    # إجراءات الأدمن النصية لها الأولوية
+    # حتى لا تتعارض مع أزرار القائمة
+    # -----------------------------------------------------
+
     if is_admin(update.effective_user.id):
         state = get_admin_state(update.effective_user.id)
 
@@ -979,12 +1153,28 @@ async def text_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 )
                 return
 
+    # -----------------------------------------------------
+    # التعامل مع أزرار القائمة
+    # قبل وضع الذكاء الاصطناعي وخطوات الحجز
+    # -----------------------------------------------------
+
+    if await handle_menu_text(update, ctx, msg):
+        return
+
+    # -----------------------------------------------------
     # المحادثة الذكية
+    # -----------------------------------------------------
+
     if ctx.user_data.get("ai_mode"):
         await ai_reply(update, ctx)
         return
 
+    # -----------------------------------------------------
     # خطوات الحجز
+    # -----------------------------------------------------
+
+    step = ctx.user_data.get("step")
+
     if not step:
         await update.message.reply_text(
             "اختار من القائمة:",
@@ -1072,7 +1262,8 @@ async def my_bookings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if not rows:
         await update.message.reply_text(
-            "مافيش حجوزات مسجلة لحسابك حاليًا."
+            "مافيش حجوزات مسجلة لحسابك حاليًا.",
+            reply_markup=main_menu()
         )
         return
 
@@ -1086,7 +1277,8 @@ async def my_bookings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"🧾 الفاتورة: {b['invoice_amount']:,.2f} جنيه"
                 if b["invoice_amount"] is not None
                 else ""
-            )
+            ),
+            reply_markup=main_menu()
         )
 
 
@@ -1112,7 +1304,8 @@ async def status_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"حالة الحجز #{b['id']}: "
         f"{STATUSES.get(b['status'], b['status'])}\n"
         f"الموعد: {b['appointment_date']} الساعة {b['appointment_time']}\n"
-        f"الفرع: {b['branch_name']}"
+        f"الفرع: {b['branch_name']}",
+        reply_markup=main_menu()
     )
 
 
@@ -1299,7 +1492,8 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not ai_client:
             await q.message.reply_text(
                 "⚠️ المساعد الذكي غير مفعل حاليًا. "
-                "يرجى ضبط OPENROUTER_API_KEY في Railway."
+                "يرجى ضبط OPENROUTER_API_KEY في Railway.",
+                reply_markup=main_menu()
             )
             return
 
@@ -1310,15 +1504,9 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text(
             "🤖 أهلاً بيك في المساعد الذكي لشركة الوجيه!\n\n"
             "اسألني عن خدمات الشركة أو الفروع أو مواعيد العمل.\n\n"
-            "اكتب سؤالك وأنا هساعدك.",
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "⬅️ إنهاء المحادثة",
-                        callback_data="ai_exit"
-                    )
-                ]
-            ])
+            "اكتب سؤالك وأنا هساعدك.\n"
+            "للخروج اضغط على أي زر من القائمة الرئيسية.",
+            reply_markup=main_menu()
         )
 
     elif data == "ai_exit":
@@ -1334,7 +1522,8 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         if not rows:
             await q.message.reply_text(
-                "مافيش حجوزات مسجلة لحسابك حاليًا."
+                "مافيش حجوزات مسجلة لحسابك حاليًا.",
+                reply_markup=main_menu()
             )
         else:
             for b in rows:
@@ -1347,7 +1536,8 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         f"🧾 الفاتورة: {b['invoice_amount']:,.2f} جنيه"
                         if b["invoice_amount"] is not None
                         else ""
-                    )
+                    ),
+                    reply_markup=main_menu()
                 )
 
     elif data == "branches":
@@ -1360,11 +1550,15 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 + "\n\n"
             )
 
-        await q.message.reply_text(txt)
+        await q.message.reply_text(
+            txt,
+            reply_markup=main_menu()
+        )
 
     elif data == "hours":
         await q.message.reply_text(
-            f"🕘 مواعيد العمل:\n{WORKING_HOURS}"
+            f"🕘 مواعيد العمل:\n{WORKING_HOURS}",
+            reply_markup=main_menu()
         )
 
     elif data == "inquiry":
