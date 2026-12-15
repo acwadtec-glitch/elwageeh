@@ -22,13 +22,12 @@ TOKEN = os.environ["BOT_TOKEN"]
 
 ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])
 
-# لو الأدمن بيستخدم جروب، ضيف ADMIN_USER_ID
-# لو المحادثة خاصة مع الأدمن، يمكن تركه بنفس ADMIN_CHAT_ID
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", str(ADMIN_CHAT_ID)))
 
 WEBSITE = "https://elwgeh.vercel.app/home"
 
-WORKING_HOURS = "يوميًا من 9 صباحًا إلى 6 مساءً، الجمعة إجازة"
+# مواعيد العمل الجديدة
+WORKING_HOURS = "يوميًا من 9 صباحًا إلى 8 مساءً، الجمعة إجازة"
 
 # ==============================
 # الفروع
@@ -51,7 +50,6 @@ VEHICLES = {
     "truck": "لوري / نقل ثقيل",
     "tractor": "رأس جرار",
 }
-
 
 # ==============================
 # روابط واتساب
@@ -88,10 +86,8 @@ def validate_phone(phone):
         str.maketrans(arabic_digits, english_digits)
     )
 
-    # إزالة المسافات والشرطات
     phone = re.sub(r"[\s\-]", "", phone)
 
-    # إزالة كود مصر
     if phone.startswith("+20"):
         phone = phone[3:]
 
@@ -102,29 +98,23 @@ def validate_phone(phone):
         phone = phone[2:]
 
     if not phone.isdigit():
-
         return False, "❌ رقم الموبايل لازم يحتوي على أرقام فقط."
 
     if len(phone) < 11:
-
         missing = 11 - len(phone)
-
         return False, (
             f"❌ رقم الموبايل ناقص {missing} رقم.\n"
             "من فضلك اكتب رقم الموبايل كامل."
         )
 
     if len(phone) > 11:
-
         extra = len(phone) - 11
-
         return False, (
             f"❌ رقم الموبايل زائد {extra} رقم.\n"
             "من فضلك راجع الرقم واكتبه بشكل صحيح."
         )
 
     if not phone.startswith(("010", "011", "012", "015")):
-
         return False, (
             "❌ رقم الموبايل غير صحيح.\n"
             "رقم الموبايل المصري يجب أن يبدأ بـ:\n"
@@ -200,6 +190,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً بيك في شركة الوجيه لمنظمات الهواء في النقل الثقيل 🚛\n\n"
         "بنعمل إصلاح وصيانة للعربيات النقل الثقيل فقط.\n\n"
+        "مواعيد العمل: من 9 صباحًا إلى 8 مساءً، الجمعة إجازة.\n\n"
         "تحب نساعدك في إيه؟",
         reply_markup=main_menu()
     )
@@ -234,7 +225,6 @@ async def send_booking(ctx, user):
         ]
     ])
 
-    # إرسال صورة العربية للأدمن
     if d.get("photo_id"):
 
         await ctx.bot.send_photo(
@@ -242,14 +232,12 @@ async def send_booking(ctx, user):
             photo=d["photo_id"]
         )
 
-    # إرسال تفاصيل الحجز
     await ctx.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text=booking,
         reply_markup=confirm_kb
     )
 
-    # حفظ البيانات
     save_booking([
         datetime.now().strftime("%Y-%m-%d %H:%M"),
         d["name"],
@@ -262,10 +250,8 @@ async def send_booking(ctx, user):
         d.get("photo_id", "")
     ])
 
-    # مسح بيانات الحجز
     ctx.user_data.clear()
 
-    # إبلاغ العميل
     await ctx.bot.send_message(
         chat_id=user.id,
         text=(
@@ -387,14 +373,14 @@ async def buttons(
     # عرض الفروع
     if d == "branches":
 
-        text = "📍 فروع الشركة:\n\n" + "\n\n".join(
+        branch_text = "📍 فروع الشركة:\n\n" + "\n\n".join(
             f"*{name}*\n" +
             "\n".join(f"📞 {p}" for p in phones)
             for name, phones in BRANCHES.values()
         )
 
         await q.message.reply_text(
-            text,
+            branch_text,
             parse_mode="Markdown"
         )
 
