@@ -22,10 +22,26 @@ TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", str(ADMIN_CHAT_ID)))
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+# OpenRouter settings
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "openrouter/free"
+).strip()
 
-ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+ai_client = (
+    AsyncOpenAI(
+        api_key=OPENROUTER_API_KEY,
+        base_url="https://openrouter.ai/api/v1",
+        default_headers={
+            "HTTP-Referer": "https://elwgeh.vercel.app/home",
+            "X-Title": "El Wageeh Telegram Bot"
+        },
+        timeout=60.0,
+        max_retries=2
+    )
+    if OPENROUTER_API_KEY else None
+)
 
 WEBSITE = "https://elwgeh.vercel.app/home"
 
@@ -476,7 +492,7 @@ def admin_menu():
 
 
 # =========================================================
-# 5. الذكاء الاصطناعي AI
+# 5. الذكاء الاصطناعي AI - OpenRouter
 # =========================================================
 
 AI_SYSTEM_PROMPT = """
@@ -548,8 +564,13 @@ async def ai_reply(update, ctx):
     ctx.user_data["ai_history"] = history
 
     try:
+        log.info(
+            "Sending AI request through OpenRouter. Model: %s",
+            OPENROUTER_MODEL
+        )
+
         response = await ai_client.chat.completions.create(
-            model=OPENAI_MODEL,
+            model=OPENROUTER_MODEL,
             messages=[
                 {
                     "role": "system",
@@ -560,6 +581,9 @@ async def ai_reply(update, ctx):
             temperature=0.5,
             max_tokens=700
         )
+
+        if not response.choices:
+            raise ValueError("OpenRouter returned no choices")
 
         answer = response.choices[0].message.content
 
@@ -575,11 +599,11 @@ async def ai_reply(update, ctx):
 
         await update.message.reply_text(answer)
 
-    except Exception:
-        log.exception("AI request failed")
+    except Exception as exc:
+        log.exception("OpenRouter AI request failed: %s", exc)
 
         await update.message.reply_text(
-            "حصلت مشكلة مؤقتة في المساعد الذكي. "
+            "حصلت مشكلة أثناء الاتصال بالمساعد الذكي.\n"
             "حاول مرة تانية بعد قليل."
         )
 
@@ -588,7 +612,7 @@ async def start_ai(update, ctx):
     if not ai_client:
         await update.message.reply_text(
             "⚠️ المساعد الذكي غير مفعل.\n"
-            "يرجى ضبط OPENAI_API_KEY في Railway."
+            "يرجى ضبط OPENROUTER_API_KEY في Railway."
         )
         return
 
@@ -972,7 +996,7 @@ async def text_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 )
                 return
 
-    # ثانياً: المحادثة الذكية فقط عند تفعيل وضع AI
+    # ثانياً: المحادثة الذكية عند تفعيل وضع AI
     if ctx.user_data.get("ai_mode"):
         await ai_reply(update, ctx)
         return
@@ -1292,7 +1316,7 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not ai_client:
             await q.message.reply_text(
                 "⚠️ المساعد الذكي غير مفعل حاليًا. "
-                "يرجى ضبط OPENAI_API_KEY في Railway."
+                "يرجى ضبط OPENROUTER_API_KEY في Railway."
             )
             return
 
@@ -1598,6 +1622,16 @@ async def export_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def main():
     init_db()
+
+    if not OPENROUTER_API_KEY:
+        log.warning(
+            "OPENROUTER_API_KEY is missing. AI assistant is disabled."
+        )
+    else:
+        log.info(
+            "OpenRouter configured. Model: %s",
+            OPENROUTER_MODEL
+        )
 
     app = Application.builder().token(TOKEN).build()
 
