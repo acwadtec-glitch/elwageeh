@@ -1,10 +1,15 @@
 import os
+import csv
+from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, filters)
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "0"))
+ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])  # رقم واحد بس
+
+WEBSITE = "https://elwgeh.vercel.app/home"
+WORKING_HOURS = "اكتب مواعيد العمل هنا (مثلاً: يوميًا من 9 ص إلى 6 م، الجمعة إجازة)"
 
 BRANCHES = {
     "cairo": ("فرع القاهرة – شبرا", ["01140663055", "01140663050"]),
@@ -21,12 +26,28 @@ VEHICLES = {
 }
 
 
+def wa_link(phone):
+    # 01140663055 -> https://wa.me/201140663055
+    return f"https://wa.me/20{phone.lstrip('0')}"
+
+
 def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔧 حجز موعد إصلاح", callback_data="book")],
+        [InlineKeyboardButton("💬 استفسار عن الخدمات (واتساب)", callback_data="inquiry")],
         [InlineKeyboardButton("📍 الفروع وأرقام التواصل", callback_data="branches")],
-        [InlineKeyboardButton("❓ استفسار", callback_data="inquiry")],
+        [InlineKeyboardButton("🕘 مواعيد العمل", callback_data="hours")],
+        [InlineKeyboardButton("🌐 زور موقعنا", url=WEBSITE)],
     ])
+
+
+def save_booking(row):
+    new = not os.path.exists("bookings.csv")
+    with open("bookings.csv", "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["التاريخ", "الاسم", "الموبايل", "العربية", "المشكلة", "الفرع", "الميعاد", "تليجرام"])
+        w.writerow(row)
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -48,10 +69,17 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             for name, phones in BRANCHES.values())
         await q.message.reply_text(text, parse_mode="Markdown")
 
+    elif d == "hours":
+        await q.message.reply_text(f"🕘 مواعيد العمل:\n{WORKING_HOURS}")
+
     elif d == "inquiry":
-        ctx.user_data.clear()
-        ctx.user_data["step"] = "inquiry"
-        await q.message.reply_text("اكتب استفسارك وهنرد عليك في أقرب وقت.")
+        kb = []
+        for name, phones in BRANCHES.values():
+            kb.append([InlineKeyboardButton(f"💬 {name}", url=wa_link(phones[0]))])
+        kb.append([InlineKeyboardButton("🌐 زور موقعنا", url=WEBSITE)])
+        await q.message.reply_text(
+            "للاستفسار عن الخدمات كلم أي فرع على الواتساب 👇",
+            reply_markup=InlineKeyboardMarkup(kb))
 
     elif d == "book":
         ctx.user_data.clear()
@@ -65,8 +93,7 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if key == "other":
             ctx.user_data.clear()
             await q.message.reply_text(
-                "للأسف إحنا بنشتغل على العربيات النقل الثقيل فقط 🙏",
-                reply_markup=main_menu())
+                "للأسف إحنا بنشتغل على العربيات النقل الثقيل فقط 🙏", reply_markup=main_menu())
             return
         ctx.user_data["vehicle"] = VEHICLES[key]
         ctx.user_data["step"] = "problem"
@@ -77,6 +104,20 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["step"] = "when"
         await q.message.reply_text("تحب الميعاد إمتى؟ (اليوم والوقت المناسب لك)")
 
+    elif d.startswith("ok:"):
+        # زر التأكيد للأدمن بس
+        if q.from_user.id != ADMIN_CHAT_ID:
+            return
+        customer_id = int(d.split(":")[1])
+        try:
+            await ctx.bot.send_message(
+                customer_id,
+                "✅ تم تأكيد موعدك في شركة الوجيه. هنكون في انتظارك، "
+                "ولو احتجت تغيّر الميعاد كلم أقرب فرع.")
+            await q.edit_message_text(q.message.text + "\n\n✅ تم تأكيد الحجز وإبلاغ العميل")
+        except Exception:
+            await q.message.reply_text("تعذر إبلاغ العميل، كلمه على رقمه.")
+
 
 async def text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     step = ctx.user_data.get("step")
@@ -85,13 +126,6 @@ async def text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if not step:
         await update.message.reply_text("اختار من القايمة:", reply_markup=main_menu())
-
-    elif step == "inquiry":
-        if ADMIN_CHAT_ID:
-            await ctx.bot.send_message(
-                ADMIN_CHAT_ID, f"❓ استفسار من {u.full_name} (@{u.username})\n\n{msg}")
-        ctx.user_data.clear()
-        await update.message.reply_text("وصلتنا رسالتك ✅ هنتواصل معاك قريب.", reply_markup=main_menu())
 
     elif step == "problem":
         ctx.user_data["problem"] = msg
@@ -111,6 +145,9 @@ async def text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif step == "when":
         d = ctx.user_data
+        save_booking([
+            datetime.now().strftime("%Y-%m-%d %H:%M"), d["name"], d["phone"],
+            d["vehicle"], d["problem"], d["branch"], msg, u.username or ""])
         booking = (
             "🔧 حجز موعد إصلاح جديد\n\n"
             f"الاسم: {d['name']}\n"
@@ -121,8 +158,9 @@ async def text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"الميعاد المطلوب: {msg}\n"
             f"تليجرام: @{u.username}"
         )
-        if ADMIN_CHAT_ID:
-            await ctx.bot.send_message(ADMIN_CHAT_ID, booking)
+        confirm_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✅ تأكيد الحجز", callback_data=f"ok:{u.id}")]])
+        await ctx.bot.send_message(ADMIN_CHAT_ID, booking, reply_markup=confirm_kb)
         ctx.user_data.clear()
         await update.message.reply_text(
             "تم استلام طلب الحجز ✅ هنكلمك لتأكيد الميعاد.", reply_markup=main_menu())
