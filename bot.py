@@ -1,37 +1,33 @@
-
 import os
-import csv
 import re
-from datetime import datetime
+import csv
+import sqlite3
+import logging
+from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, ContextTypes, filters
 )
 
-# ==============================
-# إعدادات البوت
-# ==============================
+# =========================================================
+# إعدادات التشغيل
+# =========================================================
 
 TOKEN = os.environ["BOT_TOKEN"]
-
 ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])
-
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", str(ADMIN_CHAT_ID)))
-
 WEBSITE = "https://elwgeh.vercel.app/home"
 
-# مواعيد العمل الجديدة
-WORKING_HOURS = "يوميًا من 9 صباحًا إلى 8 مساءً، الجمعة إجازة"
-
-# ==============================
-# الفروع
-# ==============================
+# على Railway اربط Volume بمسار /data واجعل DB_PATH=/data/elwageeh.db
+DB_PATH = os.getenv("DB_PATH", "elwageeh.db")
+TZ = ZoneInfo("Africa/Cairo")
+WORKING_HOURS = "من السبت إلى الخميس، من 9 صباحًا إلى 8 مساءً. الجمعة إجازة."
+OPEN_HOUR = 9
+CLOSE_HOUR = 20
+SLOT_HOURS = list(range(OPEN_HOUR, CLOSE_HOUR))  # آخر بداية موعد 7 مساءً
 
 BRANCHES = {
     "cairo": ("فرع القاهرة – شبرا", ["01140663055", "01140663050"]),
@@ -39,33 +35,184 @@ BRANCHES = {
     "mit": ("فرع ميت غمر", ["01140663048", "01210222577"]),
     "alex": ("فرع الإسكندرية", ["01140663059", "01289953990"]),
 }
-
-# ==============================
-# أنواع السيارات
-# ==============================
-
 VEHICLES = {
     "trailer": "تريلا",
     "tipper": "قلاب",
     "truck": "لوري / نقل ثقيل",
     "tractor": "رأس جرار",
 }
+STATUSES = {
+    "pending": "قيد المراجعة",
+    "confirmed": "تم تأكيد الحجز",
+    "arrived": "وصلت السيارة للفرع",
+    "working": "جاري الصيانة",
+    "parts": "في انتظار قطع الغيار",
+    "done": "تم الانتهاء من الصيانة",
+    "delivered": "تم تسليم السيارة",
+    "cancelled": "تم إلغاء الحجز",
+}
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+log = logging.getLogger("elwageeh")
 
-# ==============================
-# روابط واتساب
-# ==============================
 
-def wa_link(phone):
-    return f"https://wa.me/20{phone.lstrip('0')}"
+# =========================================================
+# قاعدة البيانات
+# =========================================================
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
 
 
-# ==============================
-# القائمة الرئيسية
-# ==============================
+def init_db():
+    folder = os.path.dirname(DB_PATH)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            customer_id INTEGER NOT NULL,
+            username TEXT,
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            vehicle TEXT NOT NULL,
+            problem TEXT NOT NULL,
+            branch_key TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            appointment_date TEXT NOT NULL,
+            appointment_time TEXT NOT NULL,
+            photo_id TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            admin_note TEXT,
+            invoice_amount REAL,
+            invoice_details TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bookings_customer
+        ON bookings(customer_id);
+
+        CREATE INDEX IF NOT EXISTS idx_bookings_date_branch
+        ON bookings(branch_key, appointment_date, appointment_time);
+
+        CREATE TABLE IF NOT EXISTS admin_states (
+            admin_id INTEGER PRIMARY KEY,
+            action TEXT NOT NULL,
+            booking_id INTEGER NOT NULL
+        );
+        """)
+
+
+def now_str():
+    return datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def create_booking(data, user):
+    with db() as con:
+        # يمنع حجز نفس الفرع والموعد إذا كان الحجز غير ملغي
+        occupied = con.execute("""
+            SELECT id FROM bookings
+            WHERE branch_key=? AND appointment_date=? AND appointment_time=?
+              AND status != 'cancelled'
+        """, (data["branch_key"], data["appointment_date"], data["appointment_time"])).fetchone()
+        if occupied:
+            return None
+
+        cur = con.execute("""
+            INSERT INTO bookings (
+                created_at, customer_id, username, name, phone, vehicle, problem,
+                branch_key, branch_name, appointment_date, appointment_time,
+                photo_id, status, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (
+            now_str(), user.id, user.username or "", data["name"], data["phone"],
+            data["vehicle"], data["problem"], data["branch_key"], data["branch_name"],
+            data["appointment_date"], data["appointment_time"], data.get("photo_id"), now_str()
+        ))
+        return cur.lastrowid
+
+
+def get_booking(booking_id):
+    with db() as con:
+        return con.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+
+
+def update_status(booking_id, status):
+    with db() as con:
+        con.execute(
+            "UPDATE bookings SET status=?, updated_at=? WHERE id=?",
+            (status, now_str(), booking_id)
+        )
+
+
+def set_admin_state(admin_id, action, booking_id):
+    with db() as con:
+        con.execute("""
+            INSERT INTO admin_states(admin_id, action, booking_id)
+            VALUES(?, ?, ?)
+            ON CONFLICT(admin_id) DO UPDATE SET action=excluded.action,
+            booking_id=excluded.booking_id
+        """, (admin_id, action, booking_id))
+
+
+def get_admin_state(admin_id):
+    with db() as con:
+        return con.execute("SELECT * FROM admin_states WHERE admin_id=?", (admin_id,)).fetchone()
+
+
+def clear_admin_state(admin_id):
+    with db() as con:
+        con.execute("DELETE FROM admin_states WHERE admin_id=?", (admin_id,))
+
+
+def get_customer_bookings(customer_id, limit=10):
+    with db() as con:
+        return con.execute("""
+            SELECT * FROM bookings WHERE customer_id=?
+            ORDER BY id DESC LIMIT ?
+        """, (customer_id, limit)).fetchall()
+
+
+def available_slots(branch_key, day):
+    with db() as con:
+        taken = {
+            row["appointment_time"] for row in con.execute("""
+                SELECT appointment_time FROM bookings
+                WHERE branch_key=? AND appointment_date=? AND status!='cancelled'
+            """, (branch_key, day.isoformat())).fetchall()
+        }
+    slots = []
+    today = datetime.now(TZ).date()
+    current = datetime.now(TZ)
+    for hour in SLOT_HOURS:
+        label = f"{hour:02d}:00"
+        if day == today and hour <= current.hour:
+            continue
+        if label not in taken:
+            slots.append(label)
+    return slots
+
+
+# =========================================================
+# أدوات مساعدة والتحقق
+# =========================================================
+
+def is_admin(user_id):
+    return user_id == ADMIN_USER_ID
+
 
 def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔧 حجز موعد إصلاح", callback_data="book")],
+        [InlineKeyboardButton("📋 حجوزاتي ومتابعة الصيانة", callback_data="mybookings")],
         [InlineKeyboardButton("💬 استفسار عن الخدمات (واتساب)", callback_data="inquiry")],
         [InlineKeyboardButton("📍 الفروع وأرقام التواصل", callback_data="branches")],
         [InlineKeyboardButton("🕘 مواعيد العمل", callback_data="hours")],
@@ -73,616 +220,625 @@ def main_menu():
     ])
 
 
-# ==============================
-# التحقق من رقم الهاتف
-# ==============================
+def admin_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 آخر الحجوزات", callback_data="admin:list")],
+        [InlineKeyboardButton("📊 الإحصائيات", callback_data="admin:stats")],
+        [InlineKeyboardButton("📤 تصدير Excel", callback_data="admin:export")],
+    ])
+
+
+def wa_link(phone):
+    return f"https://wa.me/20{phone.lstrip('0')}"
+
 
 def validate_phone(phone):
-
-    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
-    english_digits = "0123456789"
-
-    phone = phone.translate(
-        str.maketrans(arabic_digits, english_digits)
-    )
-
-    phone = re.sub(r"[\s\-]", "", phone)
-
+    phone = phone.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    phone = re.sub(r"[\s\-()]", "", phone)
     if phone.startswith("+20"):
         phone = phone[3:]
-
     elif phone.startswith("0020"):
         phone = phone[4:]
-
     elif phone.startswith("20") and len(phone) > 11:
         phone = phone[2:]
-
     if not phone.isdigit():
         return False, "❌ رقم الموبايل لازم يحتوي على أرقام فقط."
-
-    if len(phone) < 11:
-        missing = 11 - len(phone)
-        return False, (
-            f"❌ رقم الموبايل ناقص {missing} رقم.\n"
-            "من فضلك اكتب رقم الموبايل كامل."
-        )
-
-    if len(phone) > 11:
-        extra = len(phone) - 11
-        return False, (
-            f"❌ رقم الموبايل زائد {extra} رقم.\n"
-            "من فضلك راجع الرقم واكتبه بشكل صحيح."
-        )
-
+    if len(phone) != 11:
+        return False, "❌ رقم الموبايل لازم يكون 11 رقم."
     if not phone.startswith(("010", "011", "012", "015")):
-        return False, (
-            "❌ رقم الموبايل غير صحيح.\n"
-            "رقم الموبايل المصري يجب أن يبدأ بـ:\n"
-            "010 أو 011 أو 012 أو 015"
-        )
-
+        return False, "❌ الرقم المصري يجب أن يبدأ بـ 010 أو 011 أو 012 أو 015."
     return True, phone
 
 
-# ==============================
-# التحقق من الاسم
-# ==============================
-
 def validate_name(name):
-
     name = name.strip()
-
-    if len(name) < 3:
-        return False, "❌ الاسم قصير جدًا، اكتب اسمك بشكل صحيح."
-
-    if len(name) > 60:
-        return False, "❌ الاسم طويل جدًا."
-
+    if len(name) < 3 or len(name) > 60:
+        return False, "❌ الاسم يجب أن يكون من 3 إلى 60 حرفًا."
     if not re.fullmatch(r"[\u0600-\u06FFa-zA-Z\s]+", name):
-        return False, (
-            "❌ الاسم يجب أن يحتوي على حروف عربية أو إنجليزية فقط."
-        )
-
+        return False, "❌ الاسم يجب أن يحتوي على حروف عربية أو إنجليزية فقط."
     return True, name
 
 
-# ==============================
-# حفظ الحجوزات
-# ==============================
-
-def save_booking(row):
-
-    new = not os.path.exists("bookings.csv")
-
-    with open(
-        "bookings.csv",
-        "a",
-        newline="",
-        encoding="utf-8-sig"
-    ) as f:
-
-        writer = csv.writer(f)
-
-        if new:
-            writer.writerow([
-                "التاريخ",
-                "الاسم",
-                "الموبايل",
-                "العربية",
-                "المشكلة",
-                "الفرع",
-                "الميعاد",
-                "تليجرام",
-                "معرف الصورة"
-            ])
-
-        writer.writerow(row)
+def parse_date(value):
+    try:
+        day = datetime.strptime(value.strip(), "%Y-%m-%d").date()
+        today = datetime.now(TZ).date()
+        if day < today or day > today + timedelta(days=30):
+            return None
+        if day.weekday() == 4:  # Friday
+            return None
+        return day
+    except ValueError:
+        return None
 
 
-# ==============================
-# بدء البوت
-# ==============================
+def booking_text(b):
+    return (
+        f"🔧 حجز رقم #{b['id']}\n\n"
+        f"👤 الاسم: {b['name']}\n"
+        f"📞 الموبايل: {b['phone']}\n"
+        f"🚛 العربية: {b['vehicle']}\n"
+        f"🔧 المشكلة: {b['problem']}\n"
+        f"📍 الفرع: {b['branch_name']}\n"
+        f"🗓 التاريخ: {b['appointment_date']}\n"
+        f"🕘 الوقت: {b['appointment_time']}\n"
+        f"📌 الحالة: {STATUSES.get(b['status'], b['status'])}\n"
+        f"💬 تليجرام: @{b['username'] or 'غير متاح'}\n"
+        f"🆔 Telegram ID: {b['customer_id']}"
+    )
+
+
+def admin_booking_keyboard(booking_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ تأكيد", callback_data=f"b:confirm:{booking_id}"),
+            InlineKeyboardButton("🔄 حالة الصيانة", callback_data=f"b:status:{booking_id}")
+        ],
+        [
+            InlineKeyboardButton("🗓 تعديل الموعد", callback_data=f"b:reschedule:{booking_id}"),
+            InlineKeyboardButton("❌ إلغاء", callback_data=f"b:cancel:{booking_id}")
+        ],
+        [InlineKeyboardButton("🧾 تسجيل فاتورة", callback_data=f"b:invoice:{booking_id}")]
+    ])
+
+
+async def notify_customer(ctx, booking, message):
+    try:
+        await ctx.bot.send_message(chat_id=booking["customer_id"], text=message)
+        return True
+    except Exception as exc:
+        log.warning("Could not notify customer %s: %s", booking["customer_id"], exc)
+        return False
+
+
+async def send_booking_to_admin(ctx, booking_id):
+    b = get_booking(booking_id)
+    if not b:
+        return
+    if b["photo_id"]:
+        await ctx.bot.send_photo(
+            chat_id=ADMIN_CHAT_ID,
+            photo=b["photo_id"],
+            caption=f"📸 صورة السيارة للحجز #{booking_id}"
+        )
+    await ctx.bot.send_message(
+        chat_id=ADMIN_CHAT_ID,
+        text=booking_text(b),
+        reply_markup=admin_booking_keyboard(booking_id)
+    )
+
+
+# =========================================================
+# بداية البوت وحجز العميل
+# =========================================================
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-
     ctx.user_data.clear()
-
     await update.message.reply_text(
         "أهلاً بيك في شركة الوجيه لمنظمات الهواء في النقل الثقيل 🚛\n\n"
-        "بنعمل إصلاح وصيانة للعربيات النقل الثقيل فقط.\n\n"
-        "مواعيد العمل: من 9 صباحًا إلى 8 مساءً، الجمعة إجازة.\n\n"
+        "بنعمل إصلاح وصيانة للعربيات النقل الثقيل فقط.\n"
+        f"🕘 مواعيد العمل: {WORKING_HOURS}\n\n"
         "تحب نساعدك في إيه؟",
         reply_markup=main_menu()
     )
 
 
-# ==============================
-# إرسال الحجز للأدمن
-# ==============================
+async def begin_booking(q, ctx):
+    ctx.user_data.clear()
+    ctx.user_data["step"] = "vehicle"
+    keyboard = [
+        [InlineKeyboardButton(v, callback_data=f"veh:{k}")]
+        for k, v in VEHICLES.items()
+    ]
+    keyboard.append([InlineKeyboardButton("ملاكي / ميكروباص / غير ذلك", callback_data="veh:other")])
+    await q.message.reply_text("🚛 اختار نوع العربية:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-async def send_booking(ctx, user):
 
-    d = ctx.user_data
-
-    booking = (
-        "🔧 حجز موعد إصلاح جديد\n\n"
-        f"👤 الاسم: {d['name']}\n"
-        f"📞 الموبايل: {d['phone']}\n"
-        f"🚛 العربية: {d['vehicle']}\n"
-        f"🔧 المشكلة: {d['problem']}\n"
-        f"📍 الفرع: {d['branch']}\n"
-        f"🕘 الميعاد المطلوب: {d['appointment']}\n"
-        f"💬 تليجرام: @{user.username or 'غير متاح'}\n"
-        f"🆔 Telegram ID: {user.id}"
+async def show_date_options(q, ctx):
+    keyboard = []
+    today = datetime.now(TZ).date()
+    for offset in range(0, 15):
+        day = today + timedelta(days=offset)
+        if day.weekday() == 4:
+            continue
+        label = day.strftime("%Y-%m-%d")
+        keyboard.append([InlineKeyboardButton(day.strftime("%A %Y-%m-%d"), callback_data=f"date:{label}")])
+    await q.message.reply_text(
+        "🗓 اختار يوم الحجز. المواعيد متاحة خلال الـ 15 يوم القادمة، والجمعة إجازة:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
-    confirm_kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "✅ تأكيد الحجز",
-                callback_data=f"ok:{user.id}"
-            )
-        ]
-    ])
 
-    if d.get("photo_id"):
+async def show_slots(q, ctx, day_text):
+    branch = ctx.user_data.get("branch_key")
+    day = parse_date(day_text)
+    if not branch or not day:
+        await q.message.reply_text("❌ التاريخ غير متاح. ابدأ الحجز من جديد.", reply_markup=main_menu())
+        ctx.user_data.clear()
+        return
+    slots = available_slots(branch, day)
+    if not slots:
+        await q.message.reply_text("للأسف كل مواعيد اليوم محجوزة. اختار يومًا آخر.")
+        return
+    keyboard = [
+        [InlineKeyboardButton(f"🕘 {slot}", callback_data=f"time:{slot}")]
+        for slot in slots
+    ]
+    keyboard.append([InlineKeyboardButton("⬅️ اختيار يوم آخر", callback_data="choose_date")])
+    await q.message.reply_text(
+        f"المواعيد المتاحة يوم {day_text} في {BRANCHES[branch][0]}:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    ctx.user_data["appointment_date"] = day_text
 
-        await ctx.bot.send_photo(
-            chat_id=ADMIN_CHAT_ID,
-            photo=d["photo_id"]
+
+async def finalize_booking(update, ctx):
+    user = update.effective_user
+    data = ctx.user_data
+    booking_id = create_booking(data, user)
+    if booking_id is None:
+        await update.effective_message.reply_text(
+            "⚠️ الموعد ده اتحجز للتو من عميل آخر. اختار موعدًا مختلفًا."
+        )
+        ctx.user_data["step"] = "date"
+        return
+    ctx.user_data.clear()
+    await update.effective_message.reply_text(
+        f"✅ تم استلام طلبك بنجاح.\n\n"
+        f"رقم الحجز: #{booking_id}\n"
+        "الحالة: قيد المراجعة.\n"
+        "هنراجع طلبك وهنكلمك لتأكيد الحجز.\n\n"
+        "تقدر تتابع طلبك من زر «حجوزاتي ومتابعة الصيانة»."
+    , reply_markup=main_menu())
+    try:
+        await send_booking_to_admin(ctx, booking_id)
+    except Exception:
+        log.exception("Failed to send booking to admin")
+        await update.effective_message.reply_text(
+            "⚠️ تم حفظ الحجز، لكن تعذر إرسال إشعار للأدمن. راجع إعدادات ADMIN_CHAT_ID."
         )
 
-    await ctx.bot.send_message(
-        chat_id=ADMIN_CHAT_ID,
-        text=booking,
-        reply_markup=confirm_kb
-    )
 
-    save_booking([
-        datetime.now().strftime("%Y-%m-%d %H:%M"),
-        d["name"],
-        d["phone"],
-        d["vehicle"],
-        d["problem"],
-        d["branch"],
-        d["appointment"],
-        user.username or "",
-        d.get("photo_id", "")
-    ])
+# =========================================================
+# الرسائل النصية والصور
+# =========================================================
 
-    ctx.user_data.clear()
-
-    await ctx.bot.send_message(
-        chat_id=user.id,
-        text=(
-            "✅ تم استلام طلب الحجز بنجاح.\n\n"
-            "هنراجع طلبك وهنكلمك لتأكيد الميعاد.\n"
-            "شكرًا لثقتك في شركة الوجيه 🚛"
-        ),
-        reply_markup=main_menu()
-    )
-
-
-# ==============================
-# استقبال الصور
-# ==============================
-
-async def receive_photo(
-    update: Update,
-    ctx: ContextTypes.DEFAULT_TYPE
-):
-
+async def receive_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if ctx.user_data.get("step") != "photo":
         return
+    ctx.user_data["photo_id"] = update.message.photo[-1].file_id
+    await update.message.reply_text("✅ استلمنا صورة العربية.")
+    await finalize_booking(update, ctx)
 
-    photo = update.message.photo[-1]
 
-    ctx.user_data["photo_id"] = photo.file_id
+async def text_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = (update.message.text or "").strip()
+    step = ctx.user_data.get("step")
 
+    # استقبال أوامر الأدمن النصية المطلوبة لتعديل موعد/فاتورة
+    if is_admin(update.effective_user.id):
+        state = get_admin_state(update.effective_user.id)
+        if state:
+            b = get_booking(state["booking_id"])
+            if not b:
+                clear_admin_state(update.effective_user.id)
+                await update.message.reply_text("الحجز غير موجود.")
+                return
+
+            if state["action"] == "reschedule":
+                # الصيغة: YYYY-MM-DD HH:00
+                match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})", msg)
+                day = parse_date(match.group(1)) if match else None
+                slot = match.group(2) if match else ""
+                if not day or slot not in [f"{h:02d}:00" for h in SLOT_HOURS]:
+                    await update.message.reply_text(
+                        "❌ صيغة غير صحيحة أو الموعد خارج ساعات العمل.\n"
+                        "اكتب مثلًا: 2026-12-20 10:00"
+                    )
+                    return
+                with db() as con:
+                    occupied = con.execute("""
+                        SELECT id FROM bookings
+                        WHERE branch_key=? AND appointment_date=? AND appointment_time=?
+                          AND status!='cancelled' AND id!=?
+                    """, (b["branch_key"], day.isoformat(), slot, b["id"])).fetchone()
+                    if occupied:
+                        await update.message.reply_text("❌ الموعد محجوز بالفعل. ابعت موعدًا آخر.")
+                        return
+                    con.execute("""
+                        UPDATE bookings SET appointment_date=?, appointment_time=?, updated_at=?
+                        WHERE id=?
+                    """, (day.isoformat(), slot, now_str(), b["id"]))
+                clear_admin_state(update.effective_user.id)
+                updated = get_booking(b["id"])
+                await notify_customer(ctx, updated,
+                    f"🗓 تم تعديل موعد حجزك رقم #{b['id']}.\n"
+                    f"الموعد الجديد: {day.isoformat()} الساعة {slot}.\n"
+                    f"الفرع: {b['branch_name']}")
+                await update.message.reply_text("✅ تم تعديل الموعد وإبلاغ العميل.")
+                return
+
+            if state["action"] == "invoice":
+                # الصيغة: المبلغ | تفاصيل الفاتورة
+                parts = msg.split("|", 1)
+                try:
+                    amount = float(parts[0].strip().replace(",", ""))
+                    if amount < 0:
+                        raise ValueError
+                except ValueError:
+                    await update.message.reply_text("❌ اكتب المبلغ رقمًا صحيحًا، ويمكن إضافة التفاصيل بعد |")
+                    return
+                details = parts[1].strip() if len(parts) > 1 else "تكلفة الصيانة"
+                with db() as con:
+                    con.execute("""
+                        UPDATE bookings SET invoice_amount=?, invoice_details=?, updated_at=?
+                        WHERE id=?
+                    """, (amount, details, now_str(), b["id"]))
+                clear_admin_state(update.effective_user.id)
+                await notify_customer(ctx, get_booking(b["id"]),
+                    f"🧾 فاتورة صيانة الحجز #{b['id']}\n\n"
+                    f"التفاصيل: {details}\n"
+                    f"الإجمالي: {amount:,.2f} جنيه\n\n"
+                    "للاستفسار تواصل مع الفرع.")
+                await update.message.reply_text("✅ تم حفظ الفاتورة وإرسالها للعميل.")
+                return
+
+    if not step:
+        await update.message.reply_text("اختار من القائمة:", reply_markup=main_menu())
+        return
+
+    if step == "problem":
+        if len(msg) < 5 or len(msg) > 500:
+            await update.message.reply_text("❌ اكتب وصفًا للمشكلة من 5 إلى 500 حرف.")
+            return
+        ctx.user_data["problem"] = msg
+        ctx.user_data["step"] = "name"
+        await update.message.reply_text("👤 اكتب اسمك بالكامل:")
+    elif step == "name":
+        valid, result = validate_name(msg)
+        if not valid:
+            await update.message.reply_text(result)
+            return
+        ctx.user_data["name"] = result
+        ctx.user_data["step"] = "phone"
+        await update.message.reply_text("📞 اكتب رقم موبايلك، مثال: 01012345678")
+    elif step == "phone":
+        valid, result = validate_phone(msg)
+        if not valid:
+            await update.message.reply_text(result)
+            return
+        ctx.user_data["phone"] = result
+        ctx.user_data["step"] = "branch"
+        keyboard = [
+            [InlineKeyboardButton(name, callback_data=f"br:{key}")]
+            for key, (name, phones) in BRANCHES.items()
+        ]
+        await update.message.reply_text("📍 اختار الفرع:", reply_markup=InlineKeyboardMarkup(keyboard))
+    elif step == "photo":
+        await update.message.reply_text(
+            "📸 ابعت صورة للعربية أو اضغط «تخطي الصورة» لإرسال الحجز.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⏭ تخطي الصورة", callback_data="skip_photo")]
+            ])
+        )
+
+
+# =========================================================
+# أوامر العميل
+# =========================================================
+
+async def my_bookings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    rows = get_customer_bookings(update.effective_user.id)
+    if not rows:
+        await update.message.reply_text("مافيش حجوزات مسجلة لحسابك حاليًا.")
+        return
+    for b in rows:
+        await update.message.reply_text(
+            f"الحجز #{b['id']}\n"
+            f"📍 {b['branch_name']}\n"
+            f"🗓 {b['appointment_date']} - {b['appointment_time']}\n"
+            f"📌 الحالة: {STATUSES.get(b['status'], b['status'])}\n"
+            + (f"🧾 الفاتورة: {b['invoice_amount']:,.2f} جنيه" if b["invoice_amount"] is not None else "")
+        )
+
+
+async def status_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args or not ctx.args[0].isdigit():
+        await update.message.reply_text("استخدم الأمر بالشكل ده: /status 123")
+        return
+    b = get_booking(int(ctx.args[0]))
+    if not b or (b["customer_id"] != update.effective_user.id and not is_admin(update.effective_user.id)):
+        await update.message.reply_text("الحجز غير موجود أو غير تابع لحسابك.")
+        return
     await update.message.reply_text(
-        "✅ تم استلام صورة العربية بنجاح.\n"
-        "جاري إرسال طلب الحجز..."
+        f"حالة الحجز #{b['id']}: {STATUSES.get(b['status'], b['status'])}\n"
+        f"الموعد: {b['appointment_date']} الساعة {b['appointment_time']}\n"
+        f"الفرع: {b['branch_name']}"
     )
 
+
+# =========================================================
+# لوحة الأدمن والتقارير
+# =========================================================
+
+async def admin_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("غير مسموح لك باستخدام لوحة الإدارة.")
+        return
+    await update.message.reply_text("🛠 لوحة إدارة شركة الوجيه", reply_markup=admin_menu())
+
+
+async def send_admin_list(message, limit=10):
+    with db() as con:
+        rows = con.execute("SELECT * FROM bookings ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    if not rows:
+        await message.reply_text("لا توجد حجوزات حتى الآن.")
+        return
+    for b in rows:
+        await message.reply_text(booking_text(b), reply_markup=admin_booking_keyboard(b["id"]))
+
+
+async def stats_message(message):
+    with db() as con:
+        total = con.execute("SELECT COUNT(*) n FROM bookings").fetchone()["n"]
+        today = datetime.now(TZ).date().isoformat()
+        today_count = con.execute("SELECT COUNT(*) n FROM bookings WHERE appointment_date=?", (today,)).fetchone()["n"]
+        rows = con.execute("SELECT status, COUNT(*) n FROM bookings GROUP BY status").fetchall()
+    lines = [f"📊 إجمالي الحجوزات: {total}", f"🗓 حجوزات اليوم: {today_count}", "", "حسب الحالة:"]
+    lines += [f"• {STATUSES.get(r['status'], r['status'])}: {r['n']}" for r in rows]
+    await message.reply_text("\n".join(lines))
+
+
+async def export_excel(message):
     try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment
+        with db() as con:
+            rows = con.execute("SELECT * FROM bookings ORDER BY id DESC").fetchall()
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Bookings"
+        headers = [
+            "رقم الحجز", "تاريخ التسجيل", "اسم العميل", "الموبايل", "نوع السيارة",
+            "المشكلة", "الفرع", "تاريخ الموعد", "وقت الموعد", "الحالة",
+            "Telegram ID", "Username", "التكلفة", "تفاصيل الفاتورة"
+        ]
+        ws.append(headers)
+        for b in rows:
+            ws.append([
+                b["id"], b["created_at"], b["name"], b["phone"], b["vehicle"],
+                b["problem"], b["branch_name"], b["appointment_date"],
+                b["appointment_time"], STATUSES.get(b["status"], b["status"]),
+                b["customer_id"], b["username"], b["invoice_amount"], b["invoice_details"]
+            ])
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="263B59")
+            cell.alignment = Alignment(horizontal="center")
+        for col in ws.columns:
+            letter = col[0].column_letter
+            ws.column_dimensions[letter].width = min(max(max(len(str(c.value or "")) for c in col) + 2, 14), 40)
+        path = "/tmp/elwageeh_bookings.xlsx"
+        wb.save(path)
+        with open(path, "rb") as f:
+            await message.reply_document(document=f, filename="elwageeh_bookings.xlsx")
+    except ImportError:
+        await message.reply_text("مكتبة openpyxl غير مثبتة. أضفها إلى requirements.txt ثم أعد النشر.")
+    except Exception:
+        log.exception("Excel export failed")
+        await message.reply_text("حدث خطأ أثناء تجهيز ملف Excel.")
 
-        await send_booking(
-            ctx,
-            update.effective_user
-        )
 
-    except Exception as e:
+# =========================================================
+# الأزرار
+# =========================================================
 
-        print(f"Booking Error: {e}")
-
-        await update.message.reply_text(
-            "⚠️ حصل خطأ أثناء إرسال الحجز.\n"
-            "من فضلك حاول مرة أخرى أو تواصل مع أقرب فرع."
-        )
-
-
-# ==============================
-# التعامل مع الأزرار
-# ==============================
-
-async def buttons(
-    update: Update,
-    ctx: ContextTypes.DEFAULT_TYPE
-):
-
+async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    d = q.data
+    data = q.data
 
-    # تأكيد الحجز للأدمن
-    if d.startswith("ok:"):
-
-        if q.from_user.id != ADMIN_USER_ID:
-
-            await q.answer(
-                "غير مسموح لك بتأكيد الحجز.",
-                show_alert=True
-            )
-            return
-
-        await q.answer()
-
-        customer_id = int(d.split(":")[1])
-
-        try:
-
-            await ctx.bot.send_message(
-                chat_id=customer_id,
-                text=(
-                    "✅ تم تأكيد موعدك في شركة الوجيه.\n\n"
-                    "هنكون في انتظارك.\n"
-                    "ولو احتجت تغيّر الميعاد كلم أقرب فرع."
-                )
-            )
-
-        except Exception as e:
-
-            print(f"Customer Notification Error: {e}")
-
-            await q.message.reply_text(
-                "⚠️ تعذر إبلاغ العميل.\n"
-                "تأكد أنه بدأ محادثة مع البوت ولم يحظره.\n"
-                f"رقم العميل: {customer_id}"
-            )
-            return
-
-        try:
-
-            await q.edit_message_text(
-                (q.message.text or "") +
-                "\n\n✅ تم تأكيد الحجز وإبلاغ العميل.",
-                reply_markup=None
-            )
-
-        except Exception as e:
-
-            print(f"Admin Message Edit Error: {e}")
-
-            await q.message.reply_text(
-                "تم إبلاغ العميل بنجاح، لكن تعذر تعديل رسالة الحجز."
-            )
-
+    # حماية جميع إجراءات الإدارة، بما فيها تحديث حالة الصيانة
+    admin_action = (
+        data.startswith("b:") or
+        data.startswith("admin:") or
+        data.startswith("setstatus:")
+    )
+    if admin_action and not is_admin(q.from_user.id):
+        await q.answer("غير مسموح لك.", show_alert=True)
         return
 
     await q.answer()
 
-    # عرض الفروع
-    if d == "branches":
+    if data == "book":
+        await begin_booking(q, ctx)
 
-        branch_text = "📍 فروع الشركة:\n\n" + "\n\n".join(
-            f"*{name}*\n" +
-            "\n".join(f"📞 {p}" for p in phones)
+    elif data == "mybookings":
+        rows = get_customer_bookings(q.from_user.id)
+        if not rows:
+            await q.message.reply_text("مافيش حجوزات مسجلة لحسابك حاليًا.")
+        else:
+            for b in rows:
+                await q.message.reply_text(
+                    f"الحجز #{b['id']}\n📍 {b['branch_name']}\n"
+                    f"🗓 {b['appointment_date']} - {b['appointment_time']}\n"
+                    f"📌 {STATUSES.get(b['status'], b['status'])}"
+                )
+
+    elif data == "branches":
+        txt = "📍 فروع الشركة:\n\n" + "\n\n".join(
+            f"*{name}*\n" + "\n".join(f"📞 {p}" for p in phones)
             for name, phones in BRANCHES.values()
         )
+        await q.message.reply_text(txt, parse_mode="Markdown")
 
-        await q.message.reply_text(
-            branch_text,
-            parse_mode="Markdown"
-        )
+    elif data == "hours":
+        await q.message.reply_text(f"🕘 مواعيد العمل:\n{WORKING_HOURS}")
 
-    # مواعيد العمل
-    elif d == "hours":
-
-        await q.message.reply_text(
-            f"🕘 مواعيد العمل:\n{WORKING_HOURS}"
-        )
-
-    # الاستفسار عن الخدمات
-    elif d == "inquiry":
-
-        kb = []
-
-        for name, phones in BRANCHES.values():
-
-            kb.append([
-                InlineKeyboardButton(
-                    f"💬 {name}",
-                    url=wa_link(phones[0])
-                )
-            ])
-
-        kb.append([
-            InlineKeyboardButton(
-                "🌐 زور موقعنا",
-                url=WEBSITE
-            )
-        ])
-
+    elif data == "inquiry":
+        keyboard = [
+            [InlineKeyboardButton(f"💬 {name}", url=wa_link(phones[0]))]
+            for name, phones in BRANCHES.values()
+        ]
+        keyboard.append([InlineKeyboardButton("🌐 زور موقعنا", url=WEBSITE)])
         await q.message.reply_text(
             "للاستفسار عن الخدمات كلم أي فرع على الواتساب 👇",
-            reply_markup=InlineKeyboardMarkup(kb)
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
-    # بدء الحجز
-    elif d == "book":
-
-        ctx.user_data.clear()
-        ctx.user_data["step"] = "vehicle"
-
-        kb = [
-            [
-                InlineKeyboardButton(
-                    vehicle,
-                    callback_data=f"veh:{key}"
-                )
-            ]
-            for key, vehicle in VEHICLES.items()
-        ]
-
-        kb.append([
-            InlineKeyboardButton(
-                "عربية ملاكي / ميكروباص / غير كده",
-                callback_data="veh:other"
-            )
-        ])
-
-        await q.message.reply_text(
-            "🚛 نوع العربية إيه؟",
-            reply_markup=InlineKeyboardMarkup(kb)
-        )
-
-    # اختيار نوع السيارة
-    elif d.startswith("veh:"):
-
-        key = d.split(":")[1]
-
+    elif data.startswith("veh:"):
+        key = data.split(":", 1)[1]
         if key == "other":
-
             ctx.user_data.clear()
-
             await q.message.reply_text(
                 "للأسف إحنا بنشتغل على العربيات النقل الثقيل فقط 🙏",
                 reply_markup=main_menu()
             )
             return
-
         if key not in VEHICLES:
             return
-
         ctx.user_data["vehicle"] = VEHICLES[key]
         ctx.user_data["step"] = "problem"
+        await q.message.reply_text("🔧 اكتب مشكلة العربية أو الصيانة المطلوبة.\nمثال: منظم الهواء بيسرب.")
 
-        await q.message.reply_text(
-            "🔧 اكتب مشكلة العربية أو الصيانة المطلوبة.\n\n"
-            "مثال: منظم الهواء بيسرب."
-        )
-
-    # اختيار الفرع
-    elif d.startswith("br:"):
-
-        key = d.split(":")[1]
-
+    elif data.startswith("br:"):
+        key = data.split(":", 1)[1]
         if key not in BRANCHES:
             return
+        ctx.user_data["branch_key"] = key
+        ctx.user_data["branch_name"] = BRANCHES[key][0]
+        ctx.user_data["step"] = "date"
+        await show_date_options(q, ctx)
 
-        ctx.user_data["branch"] = BRANCHES[key][0]
-        ctx.user_data["step"] = "when"
+    elif data == "choose_date":
+        await show_date_options(q, ctx)
 
+    elif data.startswith("date:"):
+        await show_slots(q, ctx, data.split(":", 1)[1])
+
+    elif data.startswith("time:"):
+        slot = data.split(":", 1)[1]
+        if slot not in [f"{h:02d}:00" for h in SLOT_HOURS]:
+            return
+        ctx.user_data["appointment_time"] = slot
+        ctx.user_data["step"] = "photo"
         await q.message.reply_text(
-            "🕘 تحب الميعاد إمتى؟\n"
-            "اكتب اليوم والوقت المناسب لك.\n\n"
-            "مثال: بكرة الساعة 10 صباحًا."
+            "📸 ابعت صورة للعربية أو الجزء التالف (اختياري).",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⏭ تخطي الصورة وإرسال الحجز", callback_data="skip_photo")]
+            ])
         )
 
-    # تخطي الصورة
-    elif d == "skip_photo":
-
+    elif data == "skip_photo":
         if ctx.user_data.get("step") != "photo":
             return
+        await finalize_booking(update, ctx)
 
-        try:
+    elif data == "admin:list":
+        await send_admin_list(q.message)
 
-            await send_booking(
-                ctx,
-                q.from_user
-            )
+    elif data == "admin:stats":
+        await stats_message(q.message)
 
-        except Exception as e:
+    elif data == "admin:export":
+        await export_excel(q.message)
 
-            print(f"Booking Error: {e}")
+    elif data.startswith("b:"):
+        _, action, bid_text = data.split(":")
+        bid = int(bid_text)
+        b = get_booking(bid)
+        if not b:
+            await q.message.reply_text("الحجز غير موجود.")
+            return
 
+        if action == "confirm":
+            update_status(bid, "confirmed")
+            updated = get_booking(bid)
+            await notify_customer(ctx, updated, f"✅ تم تأكيد حجزك رقم #{bid} في شركة الوجيه.\nالموعد: {b['appointment_date']} الساعة {b['appointment_time']}\nالفرع: {b['branch_name']}")
+            await q.message.reply_text("✅ تم تأكيد الحجز وإبلاغ العميل.")
+
+        elif action == "status":
+            keyboard = [
+                [InlineKeyboardButton(label, callback_data=f"setstatus:{key}:{bid}")]
+                for key, label in STATUSES.items() if key != "cancelled"
+            ]
+            await q.message.reply_text("اختار حالة الصيانة الجديدة:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+        elif action == "cancel":
+            update_status(bid, "cancelled")
+            await notify_customer(ctx, get_booking(bid), f"❌ تم إلغاء حجزك رقم #{bid}. للتنسيق على موعد جديد تواصل مع الفرع.")
+            await q.message.reply_text("تم إلغاء الحجز وإبلاغ العميل.")
+
+        elif action == "reschedule":
+            set_admin_state(q.from_user.id, "reschedule", bid)
             await q.message.reply_text(
-                "⚠️ حصل خطأ أثناء إرسال الحجز.\n"
-                "حاول مرة أخرى أو تواصل مع الفرع."
+                f"ابعت الموعد الجديد للحجز #{bid} بالصيغة:\nYYYY-MM-DD HH:00\n"
+                "مثال: 2026-12-20 10:00\n"
+                "المواعيد من 09:00 إلى 19:00، والجمعة إجازة."
             )
 
-
-# ==============================
-# استقبال الرسائل النصية
-# ==============================
-
-async def text(
-    update: Update,
-    ctx: ContextTypes.DEFAULT_TYPE
-):
-
-    step = ctx.user_data.get("step")
-    msg = update.message.text.strip()
-    u = update.effective_user
-
-    if not step:
-
-        await update.message.reply_text(
-            "اختار من القايمة:",
-            reply_markup=main_menu()
-        )
-
-    # وصف المشكلة
-    elif step == "problem":
-
-        if len(msg) < 5:
-
-            await update.message.reply_text(
-                "❌ وصف المشكلة قصير جدًا.\n"
-                "من فضلك وضح المشكلة بشكل أكبر."
+        elif action == "invoice":
+            set_admin_state(q.from_user.id, "invoice", bid)
+            await q.message.reply_text(
+                f"ابعت مبلغ الفاتورة ثم | ثم التفاصيل للحجز #{bid}.\n"
+                "مثال: 1500 | تغيير منظم الهواء وأجرة التركيب"
             )
+
+    elif data.startswith("setstatus:"):
+        _, status, bid_text = data.split(":")
+        bid = int(bid_text)
+        if status not in STATUSES or status == "cancelled":
             return
-
-        if len(msg) > 500:
-
-            await update.message.reply_text(
-                "❌ وصف المشكلة طويل جدًا.\n"
-                "اختصر المشكلة في 500 حرف."
-            )
-            return
-
-        ctx.user_data["problem"] = msg
-        ctx.user_data["step"] = "name"
-
-        await update.message.reply_text(
-            "👤 اسمك إيه؟"
+        update_status(bid, status)
+        b = get_booking(bid)
+        await notify_customer(
+            ctx, b,
+            f"🔔 تحديث حالة الصيانة للحجز #{bid}\n"
+            f"الحالة الجديدة: {STATUSES[status]}\n"
+            f"الفرع: {b['branch_name']}"
         )
-
-    # الاسم
-    elif step == "name":
-
-        valid, result = validate_name(msg)
-
-        if not valid:
-
-            await update.message.reply_text(result)
-            return
-
-        ctx.user_data["name"] = result
-        ctx.user_data["step"] = "phone"
-
-        await update.message.reply_text(
-            "📞 رقم موبايلك للتواصل؟\n\n"
-            "مثال: 01012345678"
-        )
-
-    # رقم الهاتف
-    elif step == "phone":
-
-        valid, result = validate_phone(msg)
-
-        if not valid:
-
-            await update.message.reply_text(
-                result + "\n\nحاول تكتب الرقم مرة تانية."
-            )
-            return
-
-        ctx.user_data["phone"] = result
-        ctx.user_data["step"] = "branch"
-
-        kb = [
-            [
-                InlineKeyboardButton(
-                    name,
-                    callback_data=f"br:{key}"
-                )
-            ]
-            for key, (name, phones) in BRANCHES.items()
-        ]
-
-        await update.message.reply_text(
-            "📍 تحب تحجز في أنهي فرع؟",
-            reply_markup=InlineKeyboardMarkup(kb)
-        )
-
-    # الموعد
-    elif step == "when":
-
-        if len(msg) < 3:
-
-            await update.message.reply_text(
-                "❌ الموعد غير واضح.\n"
-                "اكتب اليوم والوقت المناسب لك."
-            )
-            return
-
-        if len(msg) > 100:
-
-            await update.message.reply_text(
-                "❌ الموعد طويل جدًا، اختصره من فضلك."
-            )
-            return
-
-        ctx.user_data["appointment"] = msg
-        ctx.user_data["step"] = "photo"
-
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "⏭ تخطي وإرسال الحجز",
-                    callback_data="skip_photo"
-                )
-            ]
-        ])
-
-        await update.message.reply_text(
-            "📸 من فضلك ابعت صورة للعربية أو الجزء التالف.\n\n"
-            "الصورة اختيارية، وتقدر تتخطى الخطوة.",
-            reply_markup=keyboard
-        )
-
-    # لو العميل كتب نص بدل الصورة
-    elif step == "photo":
-
-        await update.message.reply_text(
-            "📸 من فضلك ابعت صورة للعربية.\n\n"
-            "أو اضغط على زر تخطي وإرسال الحجز."
-        )
+        await q.message.reply_text(f"✅ تم تحديث الحالة إلى: {STATUSES[status]} وإبلاغ العميل.")
 
 
-# ==============================
+# =========================================================
 # تشغيل البوت
-# ==============================
+# =========================================================
 
 def main():
-
+    init_db()
     app = Application.builder().token(TOKEN).build()
 
-    app.add_handler(
-        CommandHandler("start", start)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("mybookings", my_bookings))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("stats", lambda u, c: stats_message(u.message) if is_admin(u.effective_user.id) else u.message.reply_text("غير مسموح لك.")))
+    app.add_handler(CommandHandler("export", lambda u, c: export_excel(u.message) if is_admin(u.effective_user.id) else u.message.reply_text("غير مسموح لك.")))
+    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(MessageHandler(filters.PHOTO, receive_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
 
-    app.add_handler(
-        CallbackQueryHandler(buttons)
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.PHOTO,
-            receive_photo
-        )
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            text
-        )
-    )
-
-    print("El Wageeh Bot Started Successfully!")
-
-    app.run_polling()
+    log.info("El Wageeh advanced bot started")
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
